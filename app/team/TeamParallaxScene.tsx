@@ -17,8 +17,9 @@ import { ParallaxBarrierEffect } from "three/examples/jsm/effects/ParallaxBarrie
 export interface TeamMember {
   id: string;
   name: string;
+  role: string;
+  department: string;
   src: string;
-  filename: string;
 }
 
 interface TeamParallaxSceneProps {
@@ -29,7 +30,6 @@ interface BubbleNode {
   group: THREE.Group;
   shell: THREE.Mesh;
   photoDisc: THREE.Mesh;
-  ring: THREE.Mesh;
   member: TeamMember;
   basePos: THREE.Vector3;
   phaseOffset: number;
@@ -126,6 +126,101 @@ function createPlaceholderTexture(initials: string): THREE.CanvasTexture {
   return texture;
 }
 
+function removeTemplateBackground(
+  ctx: CanvasRenderingContext2D,
+  size: number
+): void {
+  const imageData = ctx.getImageData(0, 0, size, size);
+  const data = imageData.data;
+  const total = size * size;
+  const visited = new Uint8Array(total);
+  const isBg = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+
+  const isTealOrGreenBg = (idx: number): boolean => {
+    const o = idx * 4;
+    const r = data[o];
+    const g = data[o + 1];
+    const b = data[o + 2];
+    // Matches the Empire teal/mint-green backdrop & its lighter watermark/rings
+    return g > r + 14 && b >= r - 6 && g - r + (b - r) > 22;
+  };
+
+  const isWhiteBg = (idx: number): boolean => {
+    const o = idx * 4;
+    const r = data[o];
+    const g = data[o + 1];
+    const b = data[o + 2];
+    const maxC = Math.max(r, g, b);
+    const minC = Math.min(r, g, b);
+    return r > 236 && g > 236 && b > 236 && maxC - minC < 18;
+  };
+
+  const isBgCandidate = (idx: number): boolean =>
+    isTealOrGreenBg(idx) || isWhiteBg(idx);
+
+  const enqueue = (idx: number) => {
+    if (visited[idx]) return;
+    visited[idx] = 1;
+    if (isBgCandidate(idx)) {
+      isBg[idx] = 1;
+      queue[tail++] = idx;
+    }
+  };
+
+  // Seed flood-fill from top, left, and right edges (avoids bottom-center white shirts)
+  for (let x = 0; x < size; x++) {
+    enqueue(x);
+  }
+  for (let y = 0; y < size; y++) {
+    enqueue(y * size);
+    enqueue(y * size + (size - 1));
+  }
+
+  while (head < tail) {
+    const curr = queue[head++];
+    const x = curr % size;
+    const y = (curr - x) / size;
+
+    if (x > 0) enqueue(curr - 1);
+    if (x < size - 1) enqueue(curr + 1);
+    if (y > 0) enqueue(curr - size);
+    if (y < size - 1) enqueue(curr + size);
+  }
+
+  // Clear background pixels and soften/despill 1px fringe around hair & shoulders
+  for (let i = 0; i < total; i++) {
+    const o = i * 4;
+    if (isBg[i]) {
+      data[o + 3] = 0;
+      continue;
+    }
+
+    const x = i % size;
+    const y = (i - x) / size;
+    let bgNeighbors = 0;
+    if (x > 0 && isBg[i - 1]) bgNeighbors++;
+    if (x < size - 1 && isBg[i + 1]) bgNeighbors++;
+    if (y > 0 && isBg[i - size]) bgNeighbors++;
+    if (y < size - 1 && isBg[i + size]) bgNeighbors++;
+
+    if (bgNeighbors > 0) {
+      data[o + 3] = Math.round(255 * (1 - bgNeighbors * 0.2));
+      // Despill green/teal fringe
+      const r = data[o];
+      const g = data[o + 1];
+      const b = data[o + 2];
+      if (g > r + 8 && g > b) {
+        data[o + 1] = Math.round((r + b) * 0.5);
+      }
+    }
+  }
+
+  ctx.putImageData(imageData, 0, 0);
+}
+
 function createCroppedPhotoTexture(
   img: HTMLImageElement,
   maxAnisotropy: number
@@ -134,7 +229,7 @@ function createCroppedPhotoTexture(
   const canvas = document.createElement("canvas");
   canvas.width = size;
   canvas.height = size;
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
 
   if (ctx) {
     ctx.imageSmoothingEnabled = true;
@@ -150,6 +245,7 @@ function createCroppedPhotoTexture(
     const sy = Math.max(0, (ih - sh) * 0.25);
 
     ctx.drawImage(img, sx, sy, sw, sh, 0, 0, size, size);
+    removeTemplateBackground(ctx, size);
   }
 
   const texture = new THREE.CanvasTexture(canvas);
@@ -206,7 +302,12 @@ export default function TeamParallaxScene({ members }: TeamParallaxSceneProps) {
   const filteredMembers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return members;
-    return members.filter((m) => m.name.toLowerCase().includes(q));
+    return members.filter(
+      (m) =>
+        m.name.toLowerCase().includes(q) ||
+        m.role.toLowerCase().includes(q) ||
+        m.department.toLowerCase().includes(q)
+    );
   }, [members, searchQuery]);
 
   const selectedMember =
@@ -300,7 +401,6 @@ export default function TeamParallaxScene({ members }: TeamParallaxSceneProps) {
     // Shared geometries (high segment count for crisp silhouettes)
     const sphereGeo = new THREE.SphereGeometry(1, 64, 48);
     const discGeo = new THREE.CircleGeometry(0.92, 64);
-    const ringGeo = new THREE.RingGeometry(0.915, 0.945, 64);
 
     const bubbleShellMaterial = createBubbleShellMaterial();
 
@@ -335,7 +435,8 @@ export default function TeamParallaxScene({ members }: TeamParallaxSceneProps) {
 
       const discMat = new THREE.MeshBasicMaterial({
         map: placeholderTex,
-        transparent: false,
+        transparent: true,
+        alphaTest: 0.08,
         side: THREE.FrontSide,
         toneMapped: false,
       });
@@ -343,23 +444,13 @@ export default function TeamParallaxScene({ members }: TeamParallaxSceneProps) {
 
       const photoDisc = new THREE.Mesh(discGeo, discMat);
       photoDisc.userData.memberIndex = idx;
-
-      const ringMat = new THREE.MeshBasicMaterial({
-        color: 0xbae6fd,
-        transparent: true,
-        opacity: 0.45,
-        side: THREE.DoubleSide,
-      });
-      disposableMaterials.push(ringMat);
-
-      const ring = new THREE.Mesh(ringGeo, ringMat);
-      ring.position.z = 0.015;
+      photoDisc.renderOrder = 1;
 
       const shell = new THREE.Mesh(sphereGeo, bubbleShellMaterial);
       shell.userData.memberIndex = idx;
+      shell.renderOrder = 2;
 
       group.add(photoDisc);
-      group.add(ring);
       group.add(shell);
       scene.add(group);
 
@@ -369,7 +460,6 @@ export default function TeamParallaxScene({ members }: TeamParallaxSceneProps) {
         group,
         shell,
         photoDisc,
-        ring,
         member,
         basePos: new THREE.Vector3(spreadX, spreadY, spreadZ),
         phaseOffset: idx,
@@ -541,15 +631,11 @@ export default function TeamParallaxScene({ members }: TeamParallaxSceneProps) {
 
         // Keep member portrait facing the camera inside the bubble
         b.photoDisc.quaternion.copy(camera.quaternion);
-        b.ring.quaternion.copy(camera.quaternion);
 
         const targetHover = hoveredIdx === i ? 1 : 0;
         b.hoverAmount += (targetHover - b.hoverAmount) * 0.14;
         const scale = b.radius * (1 + b.hoverAmount * 0.32);
         b.group.scale.setScalar(scale);
-
-        const ringMat = b.ring.material as THREE.MeshBasicMaterial;
-        ringMat.opacity = 0.4 + b.hoverAmount * 0.6;
       }
 
       if (barrierEnabledRef.current) {
@@ -578,7 +664,6 @@ export default function TeamParallaxScene({ members }: TeamParallaxSceneProps) {
 
       sphereGeo.dispose();
       discGeo.dispose();
-      ringGeo.dispose();
       starGeo.dispose();
       disposableMaterials.forEach((m) => m.dispose());
       disposableTextures.forEach((t) => t.dispose());
@@ -653,12 +738,12 @@ export default function TeamParallaxScene({ members }: TeamParallaxSceneProps) {
 
       {/* Hover Tooltip */}
       {hoveredMember && !selectedMember && (
-        <div className="pointer-events-none fixed bottom-20 left-1/2 z-20 -translate-x-1/2 rounded-full border border-sky-300/30 bg-black/75 px-5 py-2 text-center backdrop-blur-md">
-          <p className="text-sm font-medium tracking-wide text-white">
+        <div className="pointer-events-none fixed bottom-20 left-1/2 z-20 -translate-x-1/2 rounded-2xl border border-sky-300/30 bg-black/80 px-5 py-2.5 text-center backdrop-blur-md">
+          <p className="text-sm font-semibold tracking-wide text-white">
             {hoveredMember.name}
           </p>
-          <p className="font-mono text-[10px] tracking-[0.18em] text-sky-300/80 uppercase">
-            Click bubble to view
+          <p className="mt-0.5 text-xs font-medium text-[#76ABAE]">
+            {hoveredMember.role}
           </p>
         </div>
       )}
@@ -699,7 +784,7 @@ export default function TeamParallaxScene({ members }: TeamParallaxSceneProps) {
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search team member..."
+            placeholder="Search name, role, or department..."
             aria-label="Search team member"
             className="mb-4 w-full rounded-xl border border-white/15 bg-white/5 px-3.5 py-2 text-sm text-white placeholder:text-white/40 focus:border-sky-400 focus:outline-none"
           />
@@ -715,7 +800,7 @@ export default function TeamParallaxScene({ members }: TeamParallaxSceneProps) {
                       setSelectedIndex(originalIdx);
                       setShowRoster(false);
                     }}
-                    className="group flex w-full flex-col items-center gap-2 rounded-2xl border border-white/10 bg-white/[0.04] p-2.5 text-center transition-colors hover:border-sky-400/45 hover:bg-white/10"
+                    className="group flex w-full flex-col items-center gap-1.5 rounded-2xl border border-white/10 bg-white/[0.04] p-2.5 text-center transition-colors hover:border-sky-400/45 hover:bg-white/10"
                   >
                     <div className="relative h-16 w-16 overflow-hidden rounded-full border border-white/20">
                       <Image
@@ -723,11 +808,14 @@ export default function TeamParallaxScene({ members }: TeamParallaxSceneProps) {
                         alt={member.name}
                         fill
                         sizes="64px"
-                        className="object-cover"
+                        className="object-cover object-top"
                       />
                     </div>
                     <span className="line-clamp-1 text-xs font-medium text-white/90">
                       {member.name}
+                    </span>
+                    <span className="line-clamp-1 text-[10px] text-[#76ABAE]">
+                      {member.role}
                     </span>
                   </button>
                 </li>
@@ -759,21 +847,27 @@ export default function TeamParallaxScene({ members }: TeamParallaxSceneProps) {
               Esc
             </button>
 
-            <div className="relative mt-2 h-52 w-52 overflow-hidden rounded-full border-2 border-sky-300/45 shadow-[0_0_40px_rgba(56,189,248,0.28)]">
+            <div className="relative mt-2 h-52 w-52 overflow-hidden rounded-full border-2 border-[#76ABAE]/60 shadow-[0_0_40px_rgba(118,171,174,0.28)]">
               <Image
                 src={selectedMember.src}
                 alt={selectedMember.name}
                 fill
                 sizes="208px"
-                className="object-cover"
+                className="object-cover object-top"
               />
             </div>
 
-            <h2 className="mt-5 text-xl font-semibold tracking-wide text-white">
+            <span className="mt-4 rounded-full border border-white/15 bg-white/5 px-3 py-1 text-[11px] font-semibold tracking-wider text-white/80 uppercase">
+              {selectedMember.department}
+            </span>
+            <h2 className="mt-3 text-xl font-semibold tracking-wide text-white">
               {selectedMember.name}
             </h2>
-            <p className="mt-1 font-mono text-xs tracking-[0.18em] text-sky-300/80 uppercase">
-              Empire Team &middot; {(selectedIndex ?? 0) + 1} / {members.length}
+            <p className="mt-1 text-sm font-medium text-[#76ABAE]">
+              {selectedMember.role}
+            </p>
+            <p className="mt-2 font-mono text-[11px] tracking-[0.18em] text-white/45 uppercase">
+              {(selectedIndex ?? 0) + 1} / {members.length}
             </p>
 
             <div className="mt-6 flex w-full items-center justify-between gap-3">

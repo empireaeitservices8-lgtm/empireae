@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import Script from "next/script";
 import SuperPreloader from "./components/SuperPreloader";
+import { PRELOADER_INIT_SCRIPT } from "./components/preloaderSession";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -23,8 +25,14 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     <html
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+      suppressHydrationWarning
     >
       <body className="min-h-full flex flex-col">
+        {PRELOADER_INIT_SCRIPT ? (
+          <Script id="preloader-session-init" strategy="beforeInteractive">
+            {PRELOADER_INIT_SCRIPT}
+          </Script>
+        ) : null}
         <SuperPreloader />
         {children}
       </body>
